@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CRYPTLINK</title>
+<style>
+:root {
+  --g:#0f0;
+}
+body {
+  background:#000;
+  color:var(--g);
+  font-family:monospace;
+  margin:0;
+  padding:10px;
+}
+#crt {
+  animation:flicker 0.12s infinite;
+}
+@keyframes flicker {
+  0%{opacity:1} 50%{opacity:.97} 100%{opacity:1}
+}
+#chat {
+  border:2px solid var(--g);
+  height:60vh;
+  overflow:auto;
+  padding:6px;
+  background:#020;
+}
+.msg { margin-bottom:4px }
+.me { color:#0f0 }
+.them { color:#ff0 }
+.sys { color:#0aa }
+#typing { font-size:12px }
+input,button {
+  width:100%;
+  margin-top:6px;
+  padding:10px;
+  background:#000;
+  color:var(--g);
+  border:1px solid var(--g);
+}
+</style>
+</head>
+
+<body>
+<div id="crt">
+<h2>CRYPTLINK</h2>
+<div id="chat"></div>
+<div id="typing"></div>
+<input id="msg" placeholder="message…" />
+<button onclick="send()">SEND</button>
+</div>
+
+<audio id="snd" src="data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAESsAACJWAAACABAAZGF0YQAAAAA="></audio>
+
+<script>
+(async()=>{
+
+/* ─── Crypto ─── */
+const V=1,TTL=15000;
+if(!location.hash){
+ const r=crypto.randomUUID();
+ const k=crypto.getRandomValues(new Uint8Array(32));
+ location.hash=`${V}:${r}:${btoa(String.fromCharCode(...k))}`;
+}
+const [v,room,k64]=location.hash.slice(1).split(":");
+const key=Uint8Array.from(atob(k64),c=>c.charCodeAt(0));
+const ck=await crypto.subtle.importKey("raw",key,"AES-GCM",0,["encrypt","decrypt"]);
+
+const enc=async o=>{
+ const iv=crypto.getRandomValues(new Uint8Array(12));
+ const d=new TextEncoder().encode(JSON.stringify(o));
+ const e=await crypto.subtle.encrypt({name:"AES-GCM",iv},ck,d);
+ return {v:V,iv:[...iv],d:[...new Uint8Array(e)]};
+};
+const dec=async p=>{
+ const d=await crypto.subtle.decrypt({name:"AES-GCM",iv:new Uint8Array(p.iv)},ck,new Uint8Array(p.d));
+ return JSON.parse(new TextDecoder().decode(d));
+};
+
+/* ─── UI ─── */
+const chat=q("#chat"),typing=q("#typing"),snd=q("#snd");
+const nick=prompt("nickname")||"anon";
+const add=(t,c="sys")=>{
+ const d=document.createElement("div");
+ d.className=`msg ${c}`; d.textContent=t;
+ chat.appendChild(d); chat.scrollTop=1e9;
+ snd.currentTime=0; snd.play();
+ setTimeout(()=>d.remove(),TTL);
+};
+function q(s){return document.querySelector(s)}
+
+/* ─── Signaling (public, 1-line) ─── */
+const sig=new WebSocket("wss://echo.websocket.events");
+
+/* ─── Mesh ─── */
+const peers={};
+
+sig.onmessage=async e=>{
+ let m;
+ try{m=await dec(JSON.parse(e.data))}catch{return}
+ if(m.room!==room||m.from===nick) return;
+
+ if(!peers[m.from]) makePeer(m.from,false);
+ await peers[m.from].pc.setRemoteDescription(m.sdp);
+ if(m.sdp.type==="offer"){
+  const a=await peers[m.from].pc.createAnswer();
+  await peers[m.from].pc.setLocalDescription(a);
+  signal(m.from,peers[m.from].pc.localDescription);
+ }
+};
+
+function signal(to,sdp){
+ sig.send(JSON.stringify(enc({room,from:nick,to,sdp})));
+}
+
+function makePeer(id,offer){
+ const pc=new RTCPeerConnection();
+ const dc=pc.createDataChannel("c");
+ dc.onmessage=async e=>{
+  const m=await dec(JSON.parse(e.data));
+  if(m.t==="typing"){typing.textContent=id+" typing…";setTimeout(()=>typing.textContent="",700)}
+  else add(id+": "+m.m,"them");
+ };
+ pc.onicecandidate=e=>{
+  if(!e.candidate&&pc.localDescription)
+   signal(id,pc.localDescription);
+ };
+ peers[id]={pc,dc};
+ if(offer) pc.createOffer().then(o=>pc.setLocalDescription(o));
+}
+
+/* ─── Join ─── */
+sig.onopen=()=>{
+ add("connected","sys");
+ makePeer("mesh",true);
+};
+
+/* ─── Messaging ─── */
+window.send=async()=>{
+ const i=q("#msg"); if(!i.value) return;
+ const p=await enc({m:i.value});
+ Object.values(peers).forEach(p2=>p2.dc?.send(JSON.stringify(p)));
+ add("you: "+i.value,"me");
+ i.value="";
+};
+q("#msg").oninput=async()=>{
+ const p=await enc({t:"typing"});
+ Object.values(peers).forEach(p2=>p2.dc?.send(JSON.stringify(p)));
+};
+
+})();
+</script>
+</body>
+</html>
